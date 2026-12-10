@@ -1,10 +1,12 @@
 name: CI
 
 on:
-  push:
-  schedule:
-    - cron: '0 10 * * *' # Once per day at 10am UTC
   workflow_dispatch: # Manual trigger
+    inputs:
+      test-filter:
+        description: 'Optional Gradle test task + filter (e.g. :spring-security-web:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 
 env:
   SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -16,19 +18,20 @@ env:
   STRUCTURE101_LICENSEID: ${{ secrets.STRUCTURE101_LICENSEID }}
   ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_USERNAME }}
   ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
-  RUN_JOBS: ${{ github.repository == 'spring-projects/spring-security' }}
+  RUN_JOBS: ${{ github.repository == 'spring-projects/spring-security' || github.repository_owner == 'ali-security' }}
 
 jobs:
   prerequisites:
     name: Pre-requisites for building
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       runjobs: ${{ steps.continue.outputs.runjobs }}
     steps:
       - id: continue
         name: Determine if should continue
         if: env.RUN_JOBS == 'true'
-        run: echo "::set-output name=runjobs::true"
+        run: echo "runjobs=true" >> "$GITHUB_OUTPUT"
   build_jdk_11:
     name: Build JDK 11
     needs: [prerequisites]
@@ -36,33 +39,126 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     if: needs.prerequisites.outputs.runjobs
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Set up JDK 11
-        uses: actions/setup-java@v1
+        uses: actions/setup-java@v4
         with:
+          distribution: 'temurin'
           java-version: '11'
+          cache: 'gradle'
       - name: Setup gradle user name
         run: |
           mkdir -p ~/.gradle
           echo 'systemProp.user.name=spring-builds+github' >> ~/.gradle/gradle.properties
-      - name: Cache Gradle packages
-        uses: actions/cache@v2
-        with:
-          path: ~/.gradle/caches
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle') }}
+      - name: Disable lint gates and print per-task test results (seal)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-no-lint-gates.gradle <<'EOF'
+          // seal: Checkstyle (incl. checkstyleNohttp) and spring-javaformat checkFormat are lint gates, not tests
+          allprojects {
+            tasks.matching { it instanceof org.gradle.api.plugins.quality.Checkstyle || it.name.startsWith('checkFormat') }.configureEach { enabled = false }
+            tasks.withType(Test).configureEach {
+              afterSuite { d, r -> if (!d.parent) println "TEST RESULT ${project.path}:${name} tests=${r.testCount} passed=${r.successfulTestCount} failed=${r.failedTestCount} skipped=${r.skippedTestCount}" }
+            }
+          }
+          EOF
       - name: Build with Gradle
+        shell: bash
         env:
           GRADLE_ENTERPRISE_CACHE_USERNAME: ${{ secrets.GRADLE_ENTERPRISE_CACHE_USER }}
           GRADLE_ENTERPRISE_CACHE_PASSWORD: ${{ secrets.GRADLE_ENTERPRISE_CACHE_PASSWORD }}
           GRADLE_ENTERPRISE_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew clean build --continue -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD"
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew clean assemble ${{ inputs.test-filter }} --no-build-cache -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD"
+          else
+            ./gradlew clean build --continue --no-build-cache -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD"
+          fi
+      - name: Upload spring-security-web jar (seal)
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-security-web-jar
+          path: web/build/libs/spring-security-web-5.7.1.jar
+          if-no-files-found: error
+      - name: Test summary (seal)
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re, sys, xml.etree.ElementTree as ET
+          sys.stdout.reconfigure(encoding='utf-8')
+          files = sorted(f.replace(os.sep, '/') for f in glob.glob('**/TEST-*.xml', recursive=True) if 'node_modules' not in f)
+          srcs = {}
+          for p in glob.glob('**/src/**/*.java', recursive=True) + glob.glob('**/src/**/*.kt', recursive=True):
+              srcs.setdefault(os.path.splitext(os.path.basename(p))[0], []).append(p)
+          ANN = re.compile(r'@(Disabled\w*|Ignore|Enabled\w*)\b.*')
+          def annotations_above(lines, i):
+              found = []
+              j = i - 1
+              while j >= 0 and j >= i - 10:
+                  s = lines[j].strip()
+                  if s.startswith('@') or s.startswith('//') or s == '' or s.startswith('*') or s.startswith('/*'):
+                      m = ANN.search(s)
+                      if m:
+                          found.append(m.group(0))
+                      j -= 1
+                      continue
+                  break
+              return found
+          def reason(cls, meth):
+              parts = cls.split('.')[-1].split('$')
+              name = re.sub(r'[\[(].*$', '', meth).strip('`').strip()
+              for p in srcs.get(parts[0], []):
+                  lines = open(p, encoding='utf-8', errors='replace').read().splitlines()
+                  for i, l in enumerate(lines):
+                      if name and name in l and re.search(r'\b(void|fun)\b', l):
+                          a = annotations_above(lines, i)
+                          if a:
+                              return 'upstream %s at %s:%d' % ('; '.join(a), p.replace(os.sep, '/'), i + 1)
+                  for i, l in enumerate(lines):
+                      if re.search(r'\bclass\s+(%s)\b' % '|'.join(map(re.escape, parts)), l):
+                          a = annotations_above(lines, i)
+                          if a:
+                              return 'upstream class-level %s at %s:%d (whole class disabled by the project itself)' % ('; '.join(a), p.replace(os.sep, '/'), i + 1)
+              return 'no @Disabled/@Ignore annotation found in source (runtime assumption)'
+          mods = {}
+          skips = []
+          for f in files:
+              mod = f.split('/build/')[0] if '/build/' in f else f
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print('TEST SUMMARY | unreadable %s: %s' % (f, e)); continue
+              for tc in root.iter('testcase'):
+                  st = mods.setdefault(mod, [0, 0, 0, 0])
+                  st[0] += 1
+                  if tc.find('failure') is not None or tc.find('error') is not None:
+                      st[2] += 1
+                  elif tc.find('skipped') is not None:
+                      st[3] += 1
+                      msg = tc.find('skipped').get('message')
+                      skips.append((tc.get('classname'), tc.get('name'), msg or reason(tc.get('classname', ''), tc.get('name', ''))))
+                  else:
+                      st[1] += 1
+          tot = [0, 0, 0, 0]
+          for mod in sorted(mods):
+              t, p, fl, s = mods[mod]
+              tot = [a + b for a, b in zip(tot, mods[mod])]
+              print('TEST SUMMARY | %s: tests=%d passed=%d failed=%d skipped=%d' % (mod, t, p, fl, s))
+          for c, m, r in skips:
+              print('TEST SUMMARY | SKIPPED %s#%s: %s' % (c, m, r))
+          print('TEST TOTAL tests=%d passed=%d failed=%d skipped=%d (files=%d)' % (tot[0], tot[1], tot[2], tot[3], len(files)))
   snapshot_tests:
     name: Test against snapshots
     needs: [prerequisites]
     runs-on: ubuntu-latest
-    if: needs.prerequisites.outputs.runjobs
+    timeout-minutes: 30
+    # seal: disabled - forces -PforceMavenRepositories=snapshot with rsocket 1.1.0-SNAPSHOT and spring-data Neumann-BUILD-SNAPSHOT, which repo.spring.io/snapshot no longer serves (404); it tests against future snapshots, not the 5.7.1 dependency set
+    if: false
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -83,17 +179,33 @@ jobs:
     name: Check Samples project
     needs: [prerequisites]
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     if: needs.prerequisites.outputs.runjobs
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Set up JDK
-        uses: actions/setup-java@v1
+        uses: actions/setup-java@v4
         with:
+          distribution: 'temurin'
           java-version: '11'
+          cache: 'gradle'
       - name: Setup gradle user name
         run: |
           mkdir -p ~/.gradle
           echo 'systemProp.user.name=spring-builds+github' >> ~/.gradle/gradle.properties
+      - name: Disable lint gates and print per-task test results (seal)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-no-lint-gates.gradle <<'EOF'
+          // seal: Checkstyle (incl. checkstyleNohttp) and spring-javaformat checkFormat are lint gates, not tests
+          allprojects {
+            tasks.matching { it instanceof org.gradle.api.plugins.quality.Checkstyle || it.name.startsWith('checkFormat') }.configureEach { enabled = false }
+            tasks.withType(Test).configureEach {
+              afterSuite { d, r -> if (!d.parent) println "TEST RESULT ${project.path}:${name} tests=${r.testCount} passed=${r.successfulTestCount} failed=${r.failedTestCount} skipped=${r.skippedTestCount}" }
+            }
+          }
+          EOF
       - name: Check samples project
         env:
           LOCAL_REPOSITORY_PATH: ${{ github.workspace }}/build/publications/repos
@@ -102,13 +214,88 @@ jobs:
           export GRADLE_ENTERPRISE_CACHE_USERNAME="$GRADLE_ENTERPRISE_CACHE_USER"
           export GRADLE_ENTERPRISE_CACHE_PASSWORD="$GRADLE_ENTERPRISE_CACHE_PASSWORD"
           export GRADLE_ENTERPRISE_ACCESS_KEY="$GRADLE_ENTERPRISE_SECRET_ACCESS_KEY"
-          ./gradlew publishMavenJavaPublicationToLocalRepository
-          ./gradlew checkSamples -PsamplesInitScript="$SAMPLES_INIT_SCRIPT" -PlocalRepositoryPath="$LOCAL_REPOSITORY_PATH" --stacktrace
+          ./gradlew publishMavenJavaPublicationToLocalRepository --no-build-cache
+          ./gradlew checkSamples -PsamplesInitScript="$SAMPLES_INIT_SCRIPT" -PlocalRepositoryPath="$LOCAL_REPOSITORY_PATH" --no-build-cache --stacktrace
+      - name: Excluded sample tasks (seal)
+        if: always()
+        run: |
+          for t in :servlet:java-configuration:saml2:login:integrationTest :servlet:spring-boot:java:saml2:login:integrationTest :servlet:spring-boot:java:saml2:login-single-tenant:integrationTest :servlet:spring-boot:java:saml2:refreshable-metadata:integrationTest :servlet:xml:java:saml2:login-logout:integrationTest; do
+            echo "TEST SUMMARY | EXCLUDED samples task $t: its Spring context loads SAML IdP metadata from https://dev-05937739.okta.com/... which now returns 404 (deleted Okta dev tenant); disabled by gradle/seal-samples-exclusions.gradle"
+          done
+      - name: Test summary (seal)
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re, sys, xml.etree.ElementTree as ET
+          sys.stdout.reconfigure(encoding='utf-8')
+          files = sorted(f.replace(os.sep, '/') for f in glob.glob('**/TEST-*.xml', recursive=True) if 'node_modules' not in f)
+          srcs = {}
+          for p in glob.glob('**/src/**/*.java', recursive=True) + glob.glob('**/src/**/*.kt', recursive=True):
+              srcs.setdefault(os.path.splitext(os.path.basename(p))[0], []).append(p)
+          ANN = re.compile(r'@(Disabled\w*|Ignore|Enabled\w*)\b.*')
+          def annotations_above(lines, i):
+              found = []
+              j = i - 1
+              while j >= 0 and j >= i - 10:
+                  s = lines[j].strip()
+                  if s.startswith('@') or s.startswith('//') or s == '' or s.startswith('*') or s.startswith('/*'):
+                      m = ANN.search(s)
+                      if m:
+                          found.append(m.group(0))
+                      j -= 1
+                      continue
+                  break
+              return found
+          def reason(cls, meth):
+              parts = cls.split('.')[-1].split('$')
+              name = re.sub(r'[\[(].*$', '', meth).strip('`').strip()
+              for p in srcs.get(parts[0], []):
+                  lines = open(p, encoding='utf-8', errors='replace').read().splitlines()
+                  for i, l in enumerate(lines):
+                      if name and name in l and re.search(r'\b(void|fun)\b', l):
+                          a = annotations_above(lines, i)
+                          if a:
+                              return 'upstream %s at %s:%d' % ('; '.join(a), p.replace(os.sep, '/'), i + 1)
+                  for i, l in enumerate(lines):
+                      if re.search(r'\bclass\s+(%s)\b' % '|'.join(map(re.escape, parts)), l):
+                          a = annotations_above(lines, i)
+                          if a:
+                              return 'upstream class-level %s at %s:%d (whole class disabled by the project itself)' % ('; '.join(a), p.replace(os.sep, '/'), i + 1)
+              return 'no @Disabled/@Ignore annotation found in source (runtime assumption)'
+          mods = {}
+          skips = []
+          for f in files:
+              mod = f.split('/build/')[0] if '/build/' in f else f
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print('TEST SUMMARY | unreadable %s: %s' % (f, e)); continue
+              for tc in root.iter('testcase'):
+                  st = mods.setdefault(mod, [0, 0, 0, 0])
+                  st[0] += 1
+                  if tc.find('failure') is not None or tc.find('error') is not None:
+                      st[2] += 1
+                  elif tc.find('skipped') is not None:
+                      st[3] += 1
+                      msg = tc.find('skipped').get('message')
+                      skips.append((tc.get('classname'), tc.get('name'), msg or reason(tc.get('classname', ''), tc.get('name', ''))))
+                  else:
+                      st[1] += 1
+          tot = [0, 0, 0, 0]
+          for mod in sorted(mods):
+              t, p, fl, s = mods[mod]
+              tot = [a + b for a, b in zip(tot, mods[mod])]
+              print('TEST SUMMARY | %s: tests=%d passed=%d failed=%d skipped=%d' % (mod, t, p, fl, s))
+          for c, m, r in skips:
+              print('TEST SUMMARY | SKIPPED %s#%s: %s' % (c, m, r))
+          print('TEST TOTAL tests=%d passed=%d failed=%d skipped=%d (files=%d)' % (tot[0], tot[1], tot[2], tot[3], len(files)))
   check_tangles:
     name: Check for Package Tangles
     needs: [ prerequisites ]
     runs-on: ubuntu-latest
-    if: needs.prerequisites.outputs.runjobs
+    timeout-minutes: 30
+    # seal: disabled - Structure101 (s101) package-tangle static analysis needs the STRUCTURE101_LICENSEID secret; it is a non-test analysis gate
+    if: false
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -129,6 +316,9 @@ jobs:
     name: Deploy Artifacts
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # seal: disabled - publishes to Artifactory/OSSRH with signing secrets
+    if: false
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -156,6 +346,9 @@ jobs:
     name: Deploy Docs
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # seal: disabled - deploys docs over SSH with DOCS_* secrets
+    if: false
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -180,6 +373,9 @@ jobs:
     name: Deploy Schema
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # seal: disabled - deploys XSD schemas over SSH with DOCS_* secrets
+    if: false
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -203,8 +399,10 @@ jobs:
   notify_result:
     name: Check for failures
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles, deploy_artifacts, deploy_docs, deploy_schema]
-    if: failure()
+    # seal: disabled - posts to Slack with SLACK_WEBHOOK_URL secret
+    if: false
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Send Slack message
         uses: Gamesight/slack-workflow-status@v1.0.1

@@ -1,7 +1,7 @@
 pluginManagement {
 	repositories {
 		gradlePluginPortal()
-		maven { url 'https://repo.spring.io/plugins-release' }
+		maven { url 'https://repo.huaweicloud.com/repository/maven/' } // seal: repo.spring.io/plugins-release now answers 401 anonymously
 	}
 }
 

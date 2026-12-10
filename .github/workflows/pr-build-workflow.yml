@@ -1,6 +1,6 @@
 name: PR Build
 
-on: pull_request
+on: workflow_dispatch
 
 env:
   RUN_JOBS: ${{ github.repository == 'spring-projects/spring-security' }}
@@ -9,6 +9,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - if: env.RUN_JOBS == 'true'
         uses: actions/checkout@v2

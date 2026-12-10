@@ -159,8 +159,10 @@ tasks.register('checkSamples') {
 		repository = 'spring-projects/spring-security-samples'
 		ref = samplesBranch
 		if (project.hasProperty("samplesInitScript")) {
-			initScripts = [samplesInitScript]
-			projectProperties = ["localRepositoryPath": localRepositoryPath, "springSecurityVersion": project.version]
+			// seal: second init script disables the SAML2 sample integration tests that need a deleted Okta IdP tenant
+			initScripts = [samplesInitScript, file('gradle/seal-samples-exclusions.gradle').absolutePath]
+			// seal: the samples pin spring-security.version=5.7.0-SNAPSHOT, which repo.spring.io no longer serves; point them at the jars this build just published locally
+			projectProperties = ["localRepositoryPath": localRepositoryPath, "springSecurityVersion": project.version, "spring-security.version": project.version]
 		}
 	}
 	dependsOn checkRemote

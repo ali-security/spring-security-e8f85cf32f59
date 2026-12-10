@@ -1,0 +1,21 @@
+// seal: init script applied only to the nested spring-security-samples build that checkSamples runs.
+// The SAML2 sample integration tests below build their RelyingPartyRegistrationRepository from IdP metadata at
+// https://dev-05937739.okta.com/app/.../sso/saml/metadata; that Okta dev tenant is gone (404), so the Spring
+// context cannot start. Every other samples test still runs.
+def sealExcludedSampleProjects = [
+	':servlet:java-configuration:saml2:login',
+	':servlet:spring-boot:java:saml2:login',
+	':servlet:spring-boot:java:saml2:login-single-tenant',
+	':servlet:spring-boot:java:saml2:refreshable-metadata',
+	':servlet:xml:java:saml2:login-logout',
+]
+allprojects {
+	if (sealExcludedSampleProjects.contains(project.path)) {
+		tasks.matching { it.name == 'integrationTest' }.configureEach {
+			enabled = false
+		}
+		gradle.taskGraph.whenReady {
+			println "TEST SUMMARY | EXCLUDED samples task ${project.path}:integrationTest: loads SAML IdP metadata from dev-05937739.okta.com, which now returns 404"
+		}
+	}
+}
