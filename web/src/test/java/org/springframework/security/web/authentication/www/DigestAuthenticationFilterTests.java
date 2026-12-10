@@ -17,6 +17,7 @@
 package org.springframework.security.web.authentication.www;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.util.Map;
 
 import javax.servlet.Filter;
@@ -38,6 +39,7 @@ import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserCache;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.core.userdetails.cache.NullUserCache;
@@ -373,6 +375,135 @@ public class DigestAuthenticationFilterTests {
 		MockHttpServletResponse response = executeFilterInContainerSimulator(this.filter, this.request, false);
 		assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
 		assertThat(response.getStatus()).isEqualTo(401);
+	}
+
+	@Test
+	public void digestDifferingOnlyInLastCharacterReturnsForbidden() throws Exception {
+		String responseDigest = DigestAuthUtils.generateDigest(false, USERNAME, REALM, PASSWORD, "GET", REQUEST_URI,
+				QOP, NONCE, NC, CNONCE);
+		char last = responseDigest.charAt(responseDigest.length() - 1);
+		String tamperedDigest = responseDigest.substring(0, responseDigest.length() - 1) + (last == '0' ? '1' : '0');
+		assertDigestResponseRejected(tamperedDigest);
+	}
+
+	@Test
+	public void digestDifferingOnlyInCaseReturnsForbidden() throws Exception {
+		String responseDigest = DigestAuthUtils.generateDigest(false, USERNAME, REALM, PASSWORD, "GET", REQUEST_URI,
+				QOP, NONCE, NC, CNONCE);
+		String upperCaseDigest = responseDigest.toUpperCase();
+		assertThat(upperCaseDigest).isNotEqualTo(responseDigest);
+		assertThat(upperCaseDigest).isEqualToIgnoringCase(responseDigest);
+		assertDigestResponseRejected(upperCaseDigest);
+	}
+
+	@Test
+	public void digestPrefixReturnsForbidden() throws Exception {
+		String responseDigest = DigestAuthUtils.generateDigest(false, USERNAME, REALM, PASSWORD, "GET", REQUEST_URI,
+				QOP, NONCE, NC, CNONCE);
+		assertDigestResponseRejected(responseDigest.substring(0, responseDigest.length() - 1));
+	}
+
+	@Test
+	public void digestWithAppendedCharacterReturnsForbidden() throws Exception {
+		String responseDigest = DigestAuthUtils.generateDigest(false, USERNAME, REALM, PASSWORD, "GET", REQUEST_URI,
+				QOP, NONCE, NC, CNONCE);
+		assertDigestResponseRejected(responseDigest + "0");
+	}
+
+	@Test
+	public void staleCachedUserIsRefreshedWhenDigestDoesNotMatch() throws Exception {
+		final UserDetails staleUser = new User(USERNAME, "OLD_PASSWORD",
+				AuthorityUtils.createAuthorityList("ROLE_ONE", "ROLE_TWO"));
+		final UserDetails[] cachedUser = { staleUser };
+		this.filter.setUserCache(new UserCache() {
+
+			public UserDetails getUserFromCache(String username) {
+				return cachedUser[0];
+			}
+
+			public void putUserInCache(UserDetails user) {
+				cachedUser[0] = user;
+			}
+
+			public void removeUserFromCache(String username) {
+				cachedUser[0] = null;
+			}
+
+		});
+		String responseDigest = DigestAuthUtils.generateDigest(false, USERNAME, REALM, PASSWORD, "GET", REQUEST_URI,
+				QOP, NONCE, NC, CNONCE);
+		this.request.addHeader("Authorization",
+				createAuthorizationHeader(USERNAME, REALM, NONCE, REQUEST_URI, responseDigest, QOP, NC, CNONCE));
+		executeFilterInContainerSimulator(this.filter, this.request, true);
+		assertThat(SecurityContextHolder.getContext().getAuthentication()).isNotNull();
+		assertThat(cachedUser[0]).isNotSameAs(staleUser);
+		assertThat(cachedUser[0].getPassword()).isEqualTo(PASSWORD);
+	}
+
+	@Test
+	public void equalsConstantTimeWhenDifferentLengthThenFalse() throws Exception {
+		assertThat(equalsConstantTime("abc", "a")).isFalse();
+		assertThat(equalsConstantTime("a", "abc")).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenNullAndNotEmptyThenFalse() throws Exception {
+		assertThat(equalsConstantTime(null, "a")).isFalse();
+		assertThat(equalsConstantTime("a", null)).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenNullAndNullThenTrue() throws Exception {
+		assertThat(equalsConstantTime(null, null)).isTrue();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenNullAndEmptyThenFalse() throws Exception {
+		assertThat(equalsConstantTime(null, "")).isFalse();
+		assertThat(equalsConstantTime("", null)).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenNotEmptyAndEmptyThenFalse() throws Exception {
+		assertThat(equalsConstantTime("abc", "")).isFalse();
+		assertThat(equalsConstantTime("", "abc")).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenEmptyAndEmptyThenTrue() throws Exception {
+		assertThat(equalsConstantTime("", "")).isTrue();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenDifferentCaseThenFalse() throws Exception {
+		assertThat(equalsConstantTime("aBc", "abc")).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenDifferentNonAsciiCharacterThenFalse() throws Exception {
+		assertThat(equalsConstantTime("café", "cafe")).isFalse();
+		assertThat(equalsConstantTime("café", "cafè")).isFalse();
+	}
+
+	@Test
+	public void equalsConstantTimeWhenSameThenTrue() throws Exception {
+		assertThat(equalsConstantTime("abcdef", new String("abcdef"))).isTrue();
+		assertThat(equalsConstantTime("café", new String("café"))).isTrue();
+	}
+
+	private void assertDigestResponseRejected(String responseDigest) throws Exception {
+		this.request.addHeader("Authorization",
+				createAuthorizationHeader(USERNAME, REALM, NONCE, REQUEST_URI, responseDigest, QOP, NC, CNONCE));
+		MockHttpServletResponse response = executeFilterInContainerSimulator(this.filter, this.request, false);
+		assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+		assertThat(response.getStatus()).isEqualTo(401);
+	}
+
+	private static boolean equalsConstantTime(String expected, String actual) throws Exception {
+		Method method = DigestAuthenticationFilter.class.getDeclaredMethod("equalsConstantTime", String.class,
+				String.class);
+		method.setAccessible(true);
+		return (Boolean) method.invoke(null, expected, actual);
 	}
 
 	// SEC-3108
