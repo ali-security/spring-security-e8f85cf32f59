@@ -16,6 +16,8 @@
 
 package org.springframework.security.web.util.matcher;
 
+import java.util.Locale;
+
 import javax.servlet.http.HttpServletRequest;
 
 import org.junit.jupiter.api.Test;
@@ -208,6 +210,21 @@ public class AntPathRequestMatcherTests {
 	private HttpServletRequest createRequestWithNullMethod(String path) {
 		given(this.request.getServletPath()).willReturn(path);
 		return this.request;
+	}
+
+	@Test
+	public void caseInsensitiveSubpathMatchesWhenDefaultLocaleIsTurkish() {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			Locale.setDefault(new Locale("tr", "TR"));
+			AntPathRequestMatcher matcher = new AntPathRequestMatcher("/ADMIN/**", null, false);
+			assertThat(matcher.matches(createRequest("/admin"))).isTrue();
+			assertThat(matcher.matches(createRequest("/admin/users"))).isTrue();
+			assertThat(matcher.matches(createRequest("/ADMIN/users"))).isTrue();
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
 	}
 
 	private MockHttpServletRequest createRequest(String path) {

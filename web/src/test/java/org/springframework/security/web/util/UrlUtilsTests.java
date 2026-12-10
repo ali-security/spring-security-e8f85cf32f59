@@ -16,6 +16,8 @@
 
 package org.springframework.security.web.util;
 
+import java.util.Locale;
+
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,6 +55,19 @@ public class UrlUtilsTests {
 	@Test
 	public void isValidRedirectUrlWhenEmptyThenFalse() {
 		assertThat(UrlUtils.isValidRedirectUrl("")).isFalse();
+	}
+
+	@Test
+	public void buildFullRequestUrlWhenDefaultLocaleIsTurkishThenSchemeLowercasedWithEnglishRules() {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			Locale.setDefault(new Locale("tr", "TR"));
+			assertThat(UrlUtils.buildFullRequestUrl("FILE", "localhost", 80, "/path", null))
+					.isEqualTo("file://localhost/path");
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
 	}
 
 }
