@@ -50,6 +50,8 @@ import static org.mockito.Mockito.verifyZeroInteractions;
 @ExtendWith(MockitoExtension.class)
 public class HeaderWriterFilterTests {
 
+	private static final String BODY = "sensitive";
+
 	@Mock
 	private HeaderWriter writer1;
 
@@ -112,6 +114,87 @@ public class HeaderWriterFilterTests {
 			verify(HeaderWriterFilterTests.this.writer1).writeHeaders(any(HttpServletRequest.class),
 					any(HttpServletResponse.class));
 		});
+		verifyNoMoreInteractions(this.writer1);
+	}
+
+	// gh-18942
+	@Test
+	public void doFilterWhenContentLengthSetWithSetHeaderThenHeadersWrittenBeforeCommit() throws Exception {
+		HeaderWriterFilter filter = new HeaderWriterFilter(Collections.singletonList(this.writer1));
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		filter.doFilter(request, response, (request1, response1) -> {
+			verifyNoMoreInteractions(HeaderWriterFilterTests.this.writer1);
+			((HttpServletResponse) response1).setHeader("Content-Length", String.valueOf(BODY.length()));
+			response1.getWriter().write(BODY);
+			// the body is fully written, so the container is free to commit the
+			// response: the security headers must already have been written
+			verify(HeaderWriterFilterTests.this.writer1).writeHeaders(any(HttpServletRequest.class),
+					any(HttpServletResponse.class));
+		});
+		verifyNoMoreInteractions(this.writer1);
+	}
+
+	// gh-18942
+	@Test
+	public void doFilterWhenContentLengthSetWithSetIntHeaderThenHeadersWrittenBeforeCommit() throws Exception {
+		HeaderWriterFilter filter = new HeaderWriterFilter(Collections.singletonList(this.writer1));
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		filter.doFilter(request, response, (request1, response1) -> {
+			verifyNoMoreInteractions(HeaderWriterFilterTests.this.writer1);
+			((HttpServletResponse) response1).setIntHeader("Content-Length", BODY.length());
+			response1.getWriter().write(BODY);
+			verify(HeaderWriterFilterTests.this.writer1).writeHeaders(any(HttpServletRequest.class),
+					any(HttpServletResponse.class));
+		});
+		verifyNoMoreInteractions(this.writer1);
+	}
+
+	// gh-18942
+	@Test
+	public void doFilterWhenContentLengthSetWithAddIntHeaderThenHeadersWrittenBeforeCommit() throws Exception {
+		HeaderWriterFilter filter = new HeaderWriterFilter(Collections.singletonList(this.writer1));
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		filter.doFilter(request, response, (request1, response1) -> {
+			verifyNoMoreInteractions(HeaderWriterFilterTests.this.writer1);
+			((HttpServletResponse) response1).addIntHeader("Content-Length", BODY.length());
+			response1.getWriter().write(BODY);
+			verify(HeaderWriterFilterTests.this.writer1).writeHeaders(any(HttpServletRequest.class),
+					any(HttpServletResponse.class));
+		});
+		verifyNoMoreInteractions(this.writer1);
+	}
+
+	// gh-18942
+	@Test
+	public void doFilterWhenContentLengthSetWithAddHeaderThenHeadersWrittenBeforeCommit() throws Exception {
+		HeaderWriterFilter filter = new HeaderWriterFilter(Collections.singletonList(this.writer1));
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		filter.doFilter(request, response, (request1, response1) -> {
+			verifyNoMoreInteractions(HeaderWriterFilterTests.this.writer1);
+			((HttpServletResponse) response1).addHeader("Content-Length", String.valueOf(BODY.length()));
+			response1.getWriter().write(BODY);
+			verify(HeaderWriterFilterTests.this.writer1).writeHeaders(any(HttpServletRequest.class),
+					any(HttpServletResponse.class));
+		});
+		verifyNoMoreInteractions(this.writer1);
+	}
+
+	// gh-18970
+	@Test
+	public void doFilterWhenNullContentLengthThenHeadersStillWritten() throws Exception {
+		HeaderWriterFilter filter = new HeaderWriterFilter(Collections.singletonList(this.writer1));
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		filter.doFilter(request, response, (request1, response1) -> {
+			((HttpServletResponse) response1).setHeader("Content-Length", null);
+			((HttpServletResponse) response1).addHeader("Content-Length", null);
+			response1.getWriter().append(null);
+		});
+		verify(this.writer1).writeHeaders(any(HttpServletRequest.class), any(HttpServletResponse.class));
 		verifyNoMoreInteractions(this.writer1);
 	}
 
