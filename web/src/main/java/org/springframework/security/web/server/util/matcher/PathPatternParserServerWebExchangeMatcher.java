@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2020 the original author or authors.
+ * Copyright 2002-2023 the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -60,12 +60,27 @@ public final class PathPatternParserServerWebExchangeMatcher implements ServerWe
 
 	public PathPatternParserServerWebExchangeMatcher(String pattern, HttpMethod method) {
 		Assert.notNull(pattern, "pattern cannot be null");
-		this.pattern = DEFAULT_PATTERN_PARSER.parse(pattern);
+		this.pattern = parse(pattern);
 		this.method = method;
 	}
 
 	public PathPatternParserServerWebExchangeMatcher(String pattern) {
 		this(pattern, null);
+	}
+
+	private PathPattern parse(String pattern) {
+		return DEFAULT_PATTERN_PARSER.parse(initFullPathPattern(pattern));
+	}
+
+	/**
+	 * Prepends the path separator to the pattern when it is missing, so that a pattern
+	 * such as {@code user/**} is treated as {@code /user/**} and therefore matches
+	 * request paths, which always start with the separator.
+	 * @param pattern the pattern to normalize
+	 * @return the full path pattern
+	 */
+	private static String initFullPathPattern(String pattern) {
+		return pattern.startsWith("/") ? pattern : "/" + pattern;
 	}
 
 	@Override
